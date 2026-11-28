@@ -32,7 +32,7 @@ register('en', async () =>
 const supportedLocales = new Set(['zh', 'en']);
 
 function normalizeLocale(lang: string | null): 'zh' | 'en' {
-	return lang === 'en' ? 'en' : 'zh';
+	return lang === 'zh' ? 'zh' : 'en';
 }
 
 function syncDocumentLang(lang: string): void {
@@ -44,10 +44,10 @@ function syncDocumentLang(lang: string): void {
 const savedLocale =
 	browser && supportedLocales.has(localStorage.getItem('locale') ?? '')
 		? normalizeLocale(localStorage.getItem('locale'))
-		: 'zh';
+		: 'en';
 
 init({
-	fallbackLocale: 'zh',
+	fallbackLocale: 'en',
 	initialLocale: savedLocale
 });
 

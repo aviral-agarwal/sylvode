@@ -5,8 +5,8 @@ type Loader = () => Promise<unknown>;
 
 const loaders = new Map<string, Loader>();
 const dictionaries = writable<Record<string, Dictionary>>({});
-const currentLocale = writable('zh');
-let fallbackLocale = 'zh';
+const currentLocale = writable('en');
+let fallbackLocale = 'en';
 
 function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null;
@@ -64,7 +64,7 @@ export function getLocaleFromNavigator(): string {
 }
 
 export function init(options: { fallbackLocale?: string; initialLocale?: string }): void {
-	fallbackLocale = options.fallbackLocale ?? 'zh';
+	fallbackLocale = options.fallbackLocale ?? 'en';
 	const initialLocale = options.initialLocale ?? fallbackLocale;
 	void loadLocale(fallbackLocale);
 	void loadLocale(initialLocale);

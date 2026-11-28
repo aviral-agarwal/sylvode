@@ -29,7 +29,7 @@ export const LOCALE_OPTIONS: ReadonlyArray<{ value: AppLocale; label: string }> 
 	{ value: 'en', label: 'English' }
 ];
 
-/** 'zh' for anything but 'en', as the i18n layer does. */
+/** 'en' for anything but 'zh', as the i18n layer does. */
 export function normalizeAppLocale(value: string | null | undefined): AppLocale {
-	return value === 'en' ? 'en' : 'zh';
+	return value === 'zh' ? 'zh' : 'en';
 }

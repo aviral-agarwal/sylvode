@@ -77,8 +77,10 @@ suite.check('account model: options and locale normalisation', () => {
 	assertEqual(THEME_OPTIONS.map((o) => o.value).join(','), 'light,dark,system', 'themes');
 	assertEqual(LOCALE_OPTIONS.map((o) => o.label).join(','), '中文,English', 'languages');
 	assertEqual(normalizeAppLocale('en'), 'en', 'en');
-	assertEqual(normalizeAppLocale('fr'), 'zh', 'other falls back');
-	assertEqual(normalizeAppLocale(null), 'zh', 'null');
+	assertEqual(normalizeAppLocale('zh'), 'zh', 'explicit Chinese');
+	assertEqual(normalizeAppLocale('fr'), 'en', 'other falls back');
+	assertEqual(normalizeAppLocale(null), 'en', 'null');
+	assertEqual(normalizeAppLocale(undefined), 'en', 'undefined');
 });
 
 await suite.checkAsync('BrandMark: named image, or hidden when decorative', async () => {
