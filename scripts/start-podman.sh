@@ -22,9 +22,14 @@ Usage: scripts/start-podman.sh [options]
 Builds the selected application images inside containers, then creates, starts, keeps or replaces
 application containers based on image IDs. PostgreSQL is kept running and its data preserved.
 
+Backend deployment is gated: PostgreSQL must accept TCP connections, then a one-shot `migrate`
+service applies and verifies the schema before any API, worker or MCP container is created or
+replaced. A migration failure stops the deployment and leaves existing data untouched.
+
   (no option)       Build and deploy API, worker, MCP server and frontend.
   --frontend-only   Build and deploy only the frontend. Requires a healthy API.
-  --backend-only    Build and deploy only API, worker and MCP server. Requires PostgreSQL.
+  --backend-only    Build and deploy only API, worker and MCP server. Requires PostgreSQL, and
+                    applies migrations before deploying.
   --no-build        Do not build; use the application images already in local storage.
   --pull            Pull base images before building.
   --check-config    Generate any missing configuration, validate it, and exit.
@@ -177,23 +182,55 @@ container_health() {
 }
 
 wait_for_postgres() {
-  local _ attempt
+  local cid state attempt
   for attempt in $(seq 1 60); do
-    compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1 && return 0
+    # Explicit TCP: during first-time initialisation the image runs a temporary server that only
+    # listens on the Unix socket, and a socket check would call that "ready" too early.
+    if compose exec -T postgres pg_isready -h 127.0.0.1 -U openpr -d openpr >/dev/null 2>&1; then
+      return 0
+    fi
+    cid=$(container_id_for postgres)
+    if [ -n "$cid" ]; then
+      state=$(container_state "$cid")
+      case "$state" in
+        exited | dead)
+          echo "❌ PostgreSQL stopped during startup (state: $state)" >&2
+          compose logs postgres | tail -40 >&2 || true
+          return 1
+          ;;
+      esac
+    fi
     sleep 2
   done
-  echo "❌ PostgreSQL not ready" >&2
-  compose logs postgres | tail -30 >&2 || true
+  echo "❌ PostgreSQL did not accept TCP connections within 120 seconds" >&2
+  compose ps >&2 || true
+  compose logs postgres | tail -40 >&2 || true
   return 1
 }
 
 wait_for_url() {
-  local url=$1 label=$2 _ attempt
+  local url=$1 label=$2 service=${3:-} cid state attempt
   for attempt in $(seq 1 60); do
     curl -fsS -m 5 "$url" >/dev/null 2>&1 && return 0
+    if [ -n "$service" ]; then
+      cid=$(container_id_for "$service")
+      if [ -n "$cid" ]; then
+        state=$(container_state "$cid")
+        case "$state" in
+          exited | dead)
+            echo "❌ $label stopped during startup (state: $state)" >&2
+            compose logs "$service" | tail -40 >&2 || true
+            return 1
+            ;;
+        esac
+      fi
+    fi
     sleep 2
   done
   echo "❌ $label not ready at $url" >&2
+  if [ -n "$service" ]; then
+    compose logs "$service" | tail -40 >&2 || true
+  fi
   return 1
 }
 
@@ -229,10 +266,24 @@ require_postgres() {
     echo "❌ PostgreSQL is $state. Run a full startup first: bash scripts/start-podman.sh" >&2
     exit 1
   fi
-  if ! compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1; then
+  if ! compose exec -T postgres pg_isready -h 127.0.0.1 -U openpr -d openpr >/dev/null 2>&1; then
     echo "❌ PostgreSQL is not ready. Run a full startup first: bash scripts/start-podman.sh" >&2
     exit 1
   fi
+}
+
+# Apply the application schema as an explicit deployment stage. PostgreSQL must be reachable over
+# TCP first; the one-shot container then runs the same migration runner the API embeds, exits, and
+# only a zero exit status lets deployment continue.
+run_migrations_step() {
+  echo "🗃  Applying database migrations..."
+  wait_for_postgres
+  if ! compose run --rm --no-deps -T migrate; then
+    echo "❌ Database migrations failed; application deployment stopped." >&2
+    echo "   The database and already-applied migrations were not rolled back." >&2
+    exit 1
+  fi
+  echo "✅ database migrations applied and verified"
 }
 
 require_api() {
@@ -314,10 +365,17 @@ if [ "$DO_BUILD" = 1 ]; then
     compose pull postgres
   fi
   echo "🔨 Building: ${SERVICES[*]}"
+  # Build one service at a time. A single multi-service build runs the Buildah steps in parallel,
+  # which on a memory-constrained machine has produced a failing buildah working container and
+  # aborted the whole deployment. Sequential builds are slower but reproduce reliably.
   if [ "$PULL" = 1 ]; then
-    compose build --pull "${SERVICES[@]}"
+    for service in "${SERVICES[@]}"; do
+      compose build --pull "$service"
+    done
   else
-    compose build "${SERVICES[@]}"
+    for service in "${SERVICES[@]}"; do
+      compose build "$service"
+    done
   fi
 fi
 
@@ -354,16 +412,18 @@ done
 case "$SCOPE" in
   all)
     ensure_postgres
+    run_migrations_step
     deploy_app_service api "${IMAGE_REF[api]}" "${IMAGE_ID[api]}"
-    wait_for_url "$api_url/health" "API"
+    wait_for_url "$api_url/health" "API" api
     echo "✅ api healthy"
     deploy_app_service worker "${IMAGE_REF[worker]}" "${IMAGE_ID[worker]}"
     deploy_app_service mcp-server "${IMAGE_REF[mcp-server]}" "${IMAGE_ID[mcp-server]}"
     deploy_app_service frontend "${IMAGE_REF[frontend]}" "${IMAGE_ID[frontend]}"
     ;;
   backend)
+    run_migrations_step
     deploy_app_service api "${IMAGE_REF[api]}" "${IMAGE_ID[api]}"
-    wait_for_url "$api_url/health" "API"
+    wait_for_url "$api_url/health" "API" api
     echo "✅ api healthy"
     deploy_app_service worker "${IMAGE_REF[worker]}" "${IMAGE_ID[worker]}"
     deploy_app_service mcp-server "${IMAGE_REF[mcp-server]}" "${IMAGE_ID[mcp-server]}"

@@ -30,10 +30,15 @@ services:
       - "5432"
     volumes:
       # postgres:18 keeps PGDATA at /var/lib/postgresql/18/docker; mount the parent directory.
+      # The application schema is deliberately not initialised from /docker-entrypoint-initdb.d:
+      # those files run in autocommit, which is incompatible with transaction-dependent
+      # migrations. The API's migration runner owns the schema (see `--migrate-only`).
       - pgdata:/var/lib/postgresql
-      - ./migrations:/docker-entrypoint-initdb.d
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U openpr -d openpr"]
+      # Use TCP explicitly. While initialising, the image runs a temporary server that listens on
+      # the Unix socket only; a socket-based check reports ready before the final server accepts
+      # connections.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U openpr -d openpr"]
       interval: 5s
       timeout: 3s
       retries: 20

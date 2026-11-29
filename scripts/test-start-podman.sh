@@ -102,7 +102,14 @@ def do_compose(command, rest):
             state['containers'][service]['status'] = 'running'
         else:
             state['containers'][service]['status'] = 'running'
+        if service == 'postgres' and os.environ.get('MOCK_POSTGRES_EXIT', '0') == '1':
+            state['containers'][service]['status'] = 'exited'
         save(state)
+        sys.exit(0)
+    if command == 'run':
+        services = trailing(rest)
+        if 'migrate' in services and os.environ.get('MOCK_MIGRATE_FAIL', '0') == '1':
+            sys.exit(1)
         sys.exit(0)
     if command == 'exec':
         sys.exit(int(os.environ.get('MOCK_POSTGRES_FAIL', '0')))
@@ -257,11 +264,15 @@ for engine, standalone, provider in [('docker', False, 'docker compose'),
     log, output = run_case(provider + ' startup', [], engine=engine, standalone=standalone)
     lines = [line for line in compose_tokens(log, provider) if 'ps' not in line]
     build = [line for line in lines if 'build' in line]
-    assert build and build[0][-4:] == ['api', 'worker', 'mcp-server', 'frontend'], build
+    assert [line[-1] for line in build] == ['api', 'worker', 'mcp-server', 'frontend'], build
     ups = [line for line in lines if 'up' in line]
     assert ups[0][-2:] == ['--no-recreate', 'postgres'], ups
     assert [line[-1] for line in ups[1:]] == ['api', 'worker', 'mcp-server', 'frontend'], ups
     assert not any('--force-recreate' in line for line in ups), ups
+    migrate = [line for line in lines if 'run' in line and line[-1] == 'migrate']
+    assert migrate, lines
+    assert lines.index(migrate[0]) < lines.index(ups[1]), lines
+    assert 'database migrations applied and verified' in output
     assert '🎉 Services:' in output
 
 log, _ = run_case('no-build skips image builds', ['--no-build'])
@@ -306,6 +317,7 @@ log, output = run_case('frontend-only builds and deploys only the frontend',
                              'worker': {'status': 'running'}, 'mcp-server': {'status': 'running'}})
 ups = [line for line in compose_tokens(log, 'docker compose') if 'up' in line]
 assert all(line[-1] == 'frontend' for line in ups), ups
+assert not any('run' in line for line in compose_tokens(log, 'docker compose')), 'frontend-only must not migrate'
 assert 'Frontend:' in output and 'API:' not in output
 
 log, output = run_case('frontend-only requires a healthy API', ['--frontend-only'],
@@ -320,11 +332,29 @@ log, output = run_case('backend-only builds and deploys no frontend',
                              'frontend': {'status': 'running'}})
 ups = [line for line in compose_tokens(log, 'docker compose') if 'up' in line]
 assert not any(line[-1] == 'frontend' for line in ups), ups
+migrate = [line for line in compose_tokens(log, 'docker compose') if 'run' in line and line[-1] == 'migrate']
+assert migrate, 'backend-only must apply migrations'
 assert 'API:' in output and 'Frontend:' not in output
 
 log, output = run_case('backend-only requires PostgreSQL', ['--backend-only'], status=1)
 assert ' up ' not in log and ' build ' not in log
 assert 'PostgreSQL is not running' in output
+
+log, output = run_case('migration failure stops before any application container', [],
+                       env={'MOCK_MIGRATE_FAIL': '1'},
+                       seed={'postgres': {'status': 'running'}}, status=1)
+assert any(line[-1] == 'migrate' for line in compose_tokens(log, 'docker compose')), log
+assert not any('up' in line and line[-1] in ('api', 'worker', 'mcp-server', 'frontend')
+               for line in compose_tokens(log, 'docker compose')), log
+assert 'Database migrations failed' in output
+
+log, output = run_case('PostgreSQL stopping during startup is reported', [],
+                       env={'MOCK_POSTGRES_FAIL': '1', 'MOCK_POSTGRES_EXIT': '1'},
+                       status=1)
+assert 'PostgreSQL stopped during startup' in output
+assert not any(line[-1] == 'migrate' for line in compose_tokens(log, 'docker compose')), log
+assert not any('up' in line and line[-1] in ('api', 'worker', 'mcp-server', 'frontend')
+               for line in compose_tokens(log, 'docker compose')), log
 
 log, output = run_case('failed image build leaves containers untouched', [],
                        env={'MOCK_IMAGE_BUILD_FAIL': '1'},

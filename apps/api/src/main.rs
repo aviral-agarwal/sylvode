@@ -41,6 +41,18 @@ struct Args {
     /// Print embedded build provenance as JSON and exit before loading configuration.
     #[arg(long)]
     build_info: bool,
+
+    /// Apply pending migrations, verify the schema, then exit without starting the server.
+    ///
+    /// This is the deployment migration step. It ignores the `[migrations]` escape hatches and
+    /// refuses to run while either is enabled, because a gate that can tolerate a failed
+    /// migration cannot prove the database is ready.
+    #[arg(long, conflicts_with = "require_migrations")]
+    migrate_only: bool,
+
+    /// Verify that the deployment migration step completed, then serve without applying migrations.
+    #[arg(long, conflicts_with = "migrate_only")]
+    require_migrations: bool,
 }
 
 /// Logs once per process, at startup, when this build has no `ADR-0014` isolated-apply boundary
@@ -73,6 +85,23 @@ async fn main() -> anyhow::Result<()> {
     logging::init(&config.logging, "api")?;
     warn_if_flow_collab_writes_unsupported();
 
+    // The deployment migration step runs before any application container is deployed. It owns
+    // schema changes so that a migration failure is a failed deployment, not a restart loop.
+    if args.migrate_only {
+        if config.migrations.replay || config.migrations.continue_on_error {
+            return Err(anyhow::anyhow!(
+                "--migrate-only requires migrations.replay = false and \
+                 migrations.continue_on_error = false in the configuration file"
+            ));
+        }
+        let db = connect_db(&config.database_runtime()?).await?;
+        migrate::run_migrations_with(&db, migrate::MigrationOptions::strict()).await?;
+        migrate::verify_migration_history(&db).await?;
+        migrate::verify_governance_schema(&db).await?;
+        tracing::info!("database migrations applied and verified");
+        return Ok(());
+    }
+
     // from_config first: it reports a missing database url and signing key together, so the
     // operator fixes both in one pass instead of being walked through them one at a time.
     let cfg = AppConfig::from_config(&config, "api", "0.0.0.0:8081")?;
@@ -91,8 +120,16 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let db = connect_db(&config.database_runtime()?).await?;
-    migrate::run_migrations(&db, config.migrations).await?;
-    migrate::verify_governance_schema(&db).await?;
+    if args.require_migrations {
+        // A deployed API never applies migrations: the deployment's migration stage did that and
+        // verified the result, so this process only re-checks the evidence before serving.
+        migrate::verify_migration_history(&db).await?;
+        migrate::verify_governance_schema(&db).await?;
+        tracing::info!("migration history verified; serving without applying migrations");
+    } else {
+        migrate::run_migrations(&db, config.migrations).await?;
+        migrate::verify_governance_schema(&db).await?;
+    }
     // Every router route has exactly one catalogue entry, or the API does not start.
     match api::catalogue::boot::check(router::ROUTER_SOURCES, &db).await {
         Ok(report) => tracing::info!(
@@ -251,6 +288,29 @@ mod build_info_tests {
             assert!(!status.stdout.is_empty(), "targeted test requires a dirty fixture");
             assert_eq!(embedded_build_info().git_dirty, Some(true));
         }
+    }
+}
+
+#[cfg(test)]
+mod migration_cli_tests {
+    use super::Args;
+    use clap::Parser;
+
+    #[test]
+    fn migrate_only_and_require_migrations_parse() {
+        let args = Args::try_parse_from(["api", "--migrate-only"]).expect("migrate-only parses");
+        assert!(args.migrate_only && !args.require_migrations);
+
+        let args = Args::try_parse_from(["api", "--require-migrations"]).expect("serve mode parses");
+        assert!(args.require_migrations && !args.migrate_only);
+
+        let args = Args::try_parse_from(["api"]).expect("defaults parse");
+        assert!(!args.migrate_only && !args.require_migrations);
+    }
+
+    #[test]
+    fn migration_modes_are_mutually_exclusive() {
+        assert!(Args::try_parse_from(["api", "--migrate-only", "--require-migrations"]).is_err());
     }
 }
 

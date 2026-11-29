@@ -721,6 +721,19 @@ impl MigrationOptions {
             continue_on_error: migrations.continue_on_error,
         }
     }
+
+    /// The switches the deployment migration step uses: apply pending work and treat any failure
+    /// as fatal.
+    ///
+    /// Both `replay` and `continue_on_error` exist so an operator can bring a damaged database up
+    /// for inspection. A deployment that gates the application on its migration stage must not
+    /// inherit either switch, so it asks for this value instead of mapping `[migrations]`.
+    pub const fn strict() -> Self {
+        Self {
+            replay: false,
+            continue_on_error: false,
+        }
+    }
 }
 
 pub async fn run_migrations(db: &DatabaseConnection, migrations: MigrationsConfig) -> anyhow::Result<()> {
@@ -967,6 +980,88 @@ async fn verify_recorded_migrations(db: &DatabaseConnection, tolerate_failure: b
         "the migration ledger reports {names} as applied but their objects are missing; re-run \
          with {MIGRATION_REPLAY_KEY} = true in the configuration file to re-execute every \
          migration, or start with {MIGRATION_CONTINUE_ON_ERROR_KEY} = true to inspect the database"
+    ))
+}
+
+/// Confirms that the deployment migration step fully prepared this database, without changing it.
+///
+/// This is the gate a deployed API uses before serving (`--require-migrations`) and the assertion
+/// the deployment migration step makes after applying work (`--migrate-only`). Unlike the check at
+/// the end of a migration run, a missing or failed ledger row is always fatal: no configuration
+/// escape hatch can turn it into a warning. Every migration whose file is not explicitly
+/// rerunnable or superseded is probed, so a ledger that claims success while the schema is
+/// incomplete is refused rather than served. A recorded migration whose file no longer matches its
+/// checksum is also fatal: the deployed image did not apply exactly the schema this database
+/// records.
+pub async fn verify_migration_history(db: &DatabaseConnection) -> anyhow::Result<()> {
+    let ledger_present = db
+        .query_one(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT to_regclass('schema_migrations') IS NOT NULL AS present".to_string(),
+        ))
+        .await?
+        .and_then(|row| row.try_get::<bool>("", "present").ok())
+        .unwrap_or(false);
+    if !ledger_present {
+        return Err(anyhow::anyhow!(
+            "the migration ledger is missing; run the deployment migration step before starting \
+             the API"
+        ));
+    }
+
+    let ledger = load_migration_ledger(db).await?;
+    let mut missing: Vec<&str> = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
+    let mut missing_objects: Vec<&str> = Vec::new();
+    let mut changed: Vec<&str> = Vec::new();
+
+    for (name, sql) in MIGRATIONS {
+        match ledger.get(*name) {
+            None => missing.push(name),
+            Some(recorded) if recorded.status == "failed" => failed.push(name),
+            Some(recorded) => {
+                if recorded.checksum != migration_checksum(sql) {
+                    changed.push(name);
+                }
+                if migration_probe(name)
+                    .is_some_and(|probe| matches!(probe, SchemaProbe::Rerunnable | SchemaProbe::Superseded))
+                {
+                    continue;
+                }
+                if !migration_is_present(db, name).await? {
+                    missing_objects.push(name);
+                }
+            }
+        }
+    }
+
+    let mut problems: Vec<String> = Vec::new();
+    if !missing.is_empty() {
+        problems.push(format!("not recorded: {}", missing.join(", ")));
+    }
+    if !failed.is_empty() {
+        problems.push(format!("recorded as failed: {}", failed.join(", ")));
+    }
+    if !missing_objects.is_empty() {
+        problems.push(format!(
+            "recorded as applied but their objects are missing: {}",
+            missing_objects.join(", ")
+        ));
+    }
+    if !changed.is_empty() {
+        problems.push(format!(
+            "recorded with a different checksum than the file now holds: {}",
+            changed.join(", ")
+        ));
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+
+    Err(anyhow::anyhow!(
+        "the database is not fully migrated ({}); run the deployment migration step before \
+         starting the API",
+        problems.join("; ")
     ))
 }
 

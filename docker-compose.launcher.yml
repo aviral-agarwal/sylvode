@@ -11,11 +11,36 @@
 services:
   api:
     image: ${SYLVODE_API_IMAGE:-localhost/sylvode_api:latest}
+    # The launcher runs the migration stage before this container is created. The API only
+    # re-verifies the migration history and refuses to serve from a database the stage did not
+    # prepare.
+    command: ["/app/api", "--config", "/app/config/sylvode.toml", "--require-migrations"]
     build:
       context: .
       dockerfile: Dockerfile
       args:
         APP_BIN: api
+
+  # One-shot deployment migration stage. `scripts/start-podman.sh` runs it with
+  # `compose run --rm --no-deps migrate` after PostgreSQL accepts TCP connections and before any
+  # application container is created or replaced. It uses the API image selected for deployment,
+  # so the migrations it applies are exactly the ones that release was built with.
+  migrate:
+    image: ${SYLVODE_API_IMAGE:-localhost/sylvode_api:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_BIN: api
+    command: ["/app/api", "--config", "/app/config/sylvode.toml", "--migrate-only"]
+    volumes:
+      - ${SYLVODE_APP_CONFIG_PATH:-./config/sylvode.compose.toml}:/app/config/sylvode.toml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - openpr-network
 
   worker:
     image: ${SYLVODE_WORKER_IMAGE:-localhost/sylvode_worker:latest}

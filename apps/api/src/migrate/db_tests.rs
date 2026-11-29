@@ -1,4 +1,4 @@
-use super::{MIGRATIONS, MigrationOptions, migration_is_present, run_migrations_with};
+use super::{MIGRATIONS, MigrationOptions, migration_is_present, run_migrations_with, verify_migration_history};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 use std::collections::HashMap;
 
@@ -2173,5 +2173,66 @@ async fn work_item_hint_trigger_fires_only_for_a_changed_row_and_reruns() {
             "after the {run} run the update trigger is conditional: {def}"
         );
     }
+    scratch.drop_self().await;
+}
+
+/// The deployment gate refuses an empty database, accepts a fully migrated one, and refuses a
+/// ledger that is incomplete or records a failure. This is the check a deployed API runs under
+/// `--require-migrations`, so it must not mutate the database.
+#[tokio::test]
+async fn deployment_gate_requires_a_complete_migration_history() {
+    let scratch = scratch_or_skip!("deployment_gate");
+    let db = scratch.connection();
+
+    let err = verify_migration_history(db)
+        .await
+        .expect_err("an empty database has no migration ledger");
+    assert!(err.to_string().contains("migration ledger is missing"), "{err}");
+
+    run_migrations_with(db, MigrationOptions::default())
+        .await
+        .expect("a fresh database migrates cleanly");
+    verify_migration_history(db)
+        .await
+        .expect("a fully migrated database passes the gate");
+
+    let victim = MIGRATIONS
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| !name.starts_with("0000"))
+        .expect("a non-ledger migration is registered");
+    db.execute_unprepared(&format!("DELETE FROM schema_migrations WHERE name = '{victim}'"))
+        .await
+        .expect("the ledger row is removed");
+    let err = verify_migration_history(db)
+        .await
+        .expect_err("a missing ledger row fails the gate");
+    assert!(err.to_string().contains("not recorded"), "{err}");
+    assert!(err.to_string().contains(victim), "{err}");
+
+    db.execute_unprepared(&format!(
+        "INSERT INTO schema_migrations (name, checksum, status, error, applied_at) \
+         VALUES ('{victim}', 'irrelevant', 'failed', 'test', now()) \
+         ON CONFLICT (name) DO UPDATE SET status = 'failed'"
+    ))
+    .await
+    .expect("the ledger row is recorded as failed");
+    let err = verify_migration_history(db)
+        .await
+        .expect_err("a failed ledger row fails the gate");
+    assert!(err.to_string().contains("recorded as failed"), "{err}");
+
+    db.execute_unprepared(&format!(
+        "UPDATE schema_migrations SET status = 'applied', error = NULL, checksum = 'stale' \
+         WHERE name = '{victim}'"
+    ))
+    .await
+    .expect("the ledger row is restored with a stale checksum");
+    let err = verify_migration_history(db)
+        .await
+        .expect_err("a checksum mismatch fails the gate");
+    assert!(err.to_string().contains("different checksum"), "{err}");
+    assert!(err.to_string().contains(victim), "{err}");
+
     scratch.drop_self().await;
 }

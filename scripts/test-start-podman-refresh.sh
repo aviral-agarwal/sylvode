@@ -76,6 +76,16 @@ with tempfile.TemporaryDirectory(prefix=project + '-') as tmp:
         if service != 'worker':
             index = {'api': 0, 'mcp-server': 1, 'frontend': 2}[service]
             compose += f'    ports:\n      - "127.0.0.1:{ports[index]}:80"\n'
+    # The launcher's deployment gate runs this one-shot service before any application container.
+    # The disposable fixture has no schema to change, so succeeding immediately is the contract
+    # under test: the launcher must run it, wait for it, and then deploy.
+    compose += f'''  migrate:
+    image: {images['api']}
+    build: .
+    command: ["/bin/sh", "-c", "exit 0"]
+    depends_on:
+      - postgres
+'''
     compose += 'volumes:\n  pgdata: {}\n'
     (repo / 'docker-compose.yml').write_text(compose)
     dockerfile = ('FROM docker.io/library/nginx:alpine\n'
@@ -209,7 +219,10 @@ with tempfile.TemporaryDirectory(prefix=project + '-') as tmp:
             assert after_bad[service]['State']['Running']
         print('PASS: a failed executable check leaves every current container running', flush=True)
     finally:
-        command([provider, '-p', project, 'down', '--volumes'], stdout=subprocess.DEVNULL)
+        # `--rm` already removed the one-shot migrate container, and podman-compose can still
+        # report it as missing during teardown; the cleanup itself must remain best effort.
+        subprocess.run([provider, '-p', project, 'down', '--volumes'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         for image in images.values():
             subprocess.run([podman, 'rmi', '--ignore', '--force', image],
                            stdout=subprocess.DEVNULL, check=False)
