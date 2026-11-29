@@ -97,13 +97,12 @@ for b in api collab-isolated-apply-worker worker mcp-server; do
   [ -x "target/release/$b" ] || { echo "❌ missing target/release/$b" >&2; exit 1; }
 done
 
-# ---------- start, in dependency order ----------
-# podman-compose 1.x lacks --no-deps/--no-recreate and can drop deps in a
-# combined start graph, so start sequentially and gate on readiness.
+# ---------- build before replacing any running service ----------
 [ "$MODE" = "--pull" ] && compose pull
 
 compose build
-compose up -d postgres
+# Do not let a changed compose hash recreate PostgreSQL during application updates.
+compose up -d --no-build --no-deps --no-recreate postgres
 for _ in $(seq 1 60); do
   compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1 && break
   sleep 2
@@ -112,7 +111,11 @@ compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1 \
   || { echo "❌ PostgreSQL not ready"; compose logs postgres | tail -30; exit 1; }
 echo "✅ postgres ready"
 
-compose up -d api
+# Podman Compose can keep an existing container after its image tag is rebuilt.
+# Force replacement, but exclude dependencies so PostgreSQL stays running.
+# Each service starts separately to avoid rebuilding a combined dependency graph.
+echo "♻️  Replacing application containers with the built images..."
+compose up -d --no-build --no-deps --force-recreate api
 for _ in $(seq 1 60); do
   curl -fsS -m 5 "$api_url/health" >/dev/null 2>&1 && break
   sleep 2
@@ -121,7 +124,9 @@ curl -fsS -m 5 "$api_url/health" >/dev/null 2>&1 \
   || { echo "❌ API not healthy"; compose logs api | tail -40; exit 1; }
 echo "✅ api healthy"
 
-compose up -d worker mcp-server frontend
+for service in worker mcp-server frontend; do
+  compose up -d --no-build --no-deps --force-recreate "$service"
+done
 
 # ---------- final readiness ----------
 echo "⏳ Waiting for all services..."

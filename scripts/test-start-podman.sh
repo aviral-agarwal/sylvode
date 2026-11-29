@@ -30,6 +30,8 @@ if name == 'curl':
     sys.exit(1 if failed and failed in url else 0)
 if name == 'cargo':
     sys.exit(int(os.environ.get('MOCK_BUILD_FAIL', '0')))
+if args == ['compose', 'build'] or (name == 'podman-compose' and args == ['build']):
+    sys.exit(int(os.environ.get('MOCK_IMAGE_BUILD_FAIL', '0')))
 '''
 
 def run_case(name, args, *, engine='docker', standalone=False, env=None,
@@ -91,8 +93,10 @@ for engine, standalone, provider in [('docker', False, 'docker compose'),
     log, output = run_case(provider + ' startup', [], engine=engine, standalone=standalone)
     commands = [line for line in log.splitlines() if line.startswith(provider + ' ')
                 and not line.endswith(' version') and 'pg_isready' not in line]
-    assert commands == [provider + ' build', provider + ' up -d postgres',
-                        provider + ' up -d api', provider + ' up -d worker mcp-server frontend',
+    assert commands == [provider + ' build',
+                        provider + ' up -d --no-build --no-deps --no-recreate postgres',
+                        *[provider + ' up -d --no-build --no-deps --force-recreate ' + service
+                          for service in ('api', 'worker', 'mcp-server', 'frontend')],
                         provider + ' ps'], commands
     assert 'cargo build --workspace --release' in log
     assert '🎉 Services:' in output
@@ -105,12 +109,15 @@ log, _ = run_case('missing binary stops startup', ['--no-build'], missing=True, 
 assert ' up ' not in log
 log, _ = run_case('failed build stops startup', [], env={'MOCK_BUILD_FAIL': '1'}, status=1)
 assert ' up ' not in log
+log, _ = run_case('failed image build leaves running containers alone', ['--no-build'],
+                  env={'MOCK_IMAGE_BUILD_FAIL': '1'}, status=1)
+assert ' up ' not in log and 'force-recreate' not in log
 log, _ = run_case('postgres timeout stops dependent services', ['--no-build'],
                   env={'MOCK_POSTGRES_FAIL': '1'}, status=1)
-assert 'up -d api' not in log
+assert '--force-recreate api' not in log
 log, _ = run_case('API timeout stops dependent services', ['--no-build'],
                   env={'MOCK_CURL_FAIL': ':8081/'}, status=1)
-assert 'up -d worker' not in log
+assert '--force-recreate worker' not in log
 for port in ('8090', '3000'):
     log, output = run_case('final readiness failure on port ' + port, ['--no-build'],
                            env={'MOCK_CURL_FAIL': ':' + port + '/'}, status=1)
