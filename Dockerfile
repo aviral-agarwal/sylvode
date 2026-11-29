@@ -23,6 +23,7 @@ COPY crates crates
 COPY benches benches
 COPY migrations migrations
 COPY skills skills
+COPY wit wit
 COPY spikes/collab-shared spikes/collab-shared
 COPY spikes/collab-loro spikes/collab-loro
 COPY spikes/collab-yrs-yjs spikes/collab-yrs-yjs
@@ -74,6 +75,6 @@ USER appuser
 
 EXPOSE 8080
 
-# Default entrypoint (can be overridden)
-ENTRYPOINT ["/bin/sh", "-c"]
-CMD ["exec /app/${APP_BIN}"]
+# No ENTRYPOINT or CMD here. docker-compose.yml supplies the full argument list for each service
+# (binary, --config, and any transport flags). An entrypoint such as ["/bin/sh", "-c"] would take
+# only the first argument as its script and silently drop the rest.

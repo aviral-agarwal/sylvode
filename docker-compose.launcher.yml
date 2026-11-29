@@ -1,0 +1,40 @@
+# Compose override used by scripts/start-podman.sh.
+#
+# It switches the application services from host-built binaries (Dockerfile.prebuilt) to the
+# multi-stage Dockerfile, which compiles the backend inside Debian Bookworm and runs it on the same
+# Debian release. The host's glibc therefore no longer affects the packaged backend.
+#
+# Explicit image names make the built image resolvable for the launcher's image-ID comparison.
+# Override them with the SYLVODE_*_IMAGE environment variables to run several checkouts side by
+# side. Plain `docker compose` does not use this file.
+
+services:
+  api:
+    image: ${SYLVODE_API_IMAGE:-localhost/sylvode_api:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_BIN: api
+
+  worker:
+    image: ${SYLVODE_WORKER_IMAGE:-localhost/sylvode_worker:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_BIN: worker
+
+  mcp-server:
+    image: ${SYLVODE_MCP_IMAGE:-localhost/sylvode_mcp-server:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_BIN: mcp-server
+
+  frontend:
+    image: ${SYLVODE_FRONTEND_IMAGE:-localhost/sylvode_frontend:latest}
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile

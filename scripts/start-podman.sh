@@ -3,29 +3,78 @@
 # Reuses start.sh only for config generation + validation (provider-agnostic),
 # then runs the real container commands with the detected engine.
 #
-# Usage: scripts/start-podman.sh [--check-config | --pull | --no-build]
+# The backend is compiled inside a container (docker-compose.launcher.yml points at the
+# multi-stage Dockerfile), so the host's Rust toolchain and glibc no longer decide whether the
+# packaged binaries can run. An existing application container is replaced only when the image it
+# was created from differs from the selected local image ID.
+#
+# Usage: scripts/start-podman.sh [--frontend-only | --backend-only] [--no-build] [--pull]
+#        scripts/start-podman.sh --check-config
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
-MODE="${1:-}"
 
 usage() {
-  echo "Usage: scripts/start-podman.sh [--check-config | --pull | --no-build]"
+  cat <<'EOF'
+Usage: scripts/start-podman.sh [options]
+
+Builds the selected application images inside containers, then creates, starts, keeps or replaces
+application containers based on image IDs. PostgreSQL is kept running and its data preserved.
+
+  (no option)       Build and deploy API, worker, MCP server and frontend.
+  --frontend-only   Build and deploy only the frontend. Requires a healthy API.
+  --backend-only    Build and deploy only API, worker and MCP server. Requires PostgreSQL.
+  --no-build        Do not build; use the application images already in local storage.
+  --pull            Pull base images before building.
+  --check-config    Generate any missing configuration, validate it, and exit.
+  -h, --help        Show this help.
+
+Examples:
+  bash scripts/start-podman.sh
+  bash scripts/start-podman.sh --frontend-only
+  bash scripts/start-podman.sh --backend-only --no-build
+EOF
 }
-case "$MODE" in
-  '' | --check-config | --pull | --no-build) ;;
-  -h | --help) usage; exit 0 ;;
-  *) echo "Unknown argument: $MODE" >&2; usage >&2; exit 2 ;;
-esac
-if (($# > 1)); then
-  echo "Only one argument is accepted, got: $*" >&2
+
+DO_BUILD=1
+PULL=0
+CHECK_CONFIG=0
+FRONTEND_ONLY=0
+BACKEND_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --check-config) CHECK_CONFIG=1 ;;
+    --pull) PULL=1 ;;
+    --no-build) DO_BUILD=0 ;;
+    --frontend-only) FRONTEND_ONLY=1 ;;
+    --backend-only) BACKEND_ONLY=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "Unknown argument: $arg" >&2; usage >&2; exit 2 ;;
+  esac
+done
+if [ "$CHECK_CONFIG" = 1 ] && { [ "$PULL" = 1 ] || [ "$DO_BUILD" = 0 ] ||
+  [ "$FRONTEND_ONLY" = 1 ] || [ "$BACKEND_ONLY" = 1 ]; }; then
+  echo "--check-config cannot be combined with deployment options" >&2
   usage >&2
   exit 2
 fi
+if [ "$PULL" = 1 ] && [ "$DO_BUILD" = 0 ]; then
+  echo "--pull cannot be combined with --no-build" >&2
+  usage >&2
+  exit 2
+fi
+if [ "$FRONTEND_ONLY" = 1 ] && [ "$BACKEND_ONLY" = 1 ]; then
+  echo "--frontend-only and --backend-only cannot be combined" >&2
+  usage >&2
+  exit 2
+fi
+SCOPE=all
+if [ "$FRONTEND_ONLY" = 1 ]; then SCOPE=frontend; fi
+if [ "$BACKEND_ONLY" = 1 ]; then SCOPE=backend; fi
 
 # Configuration checks also work on hosts without a container engine.
-if [ "$MODE" = "--check-config" ]; then
+if [ "$CHECK_CONFIG" = 1 ]; then
   exec bash scripts/start.sh --check-config
 fi
 
@@ -50,11 +99,17 @@ else
   echo "❌ podman found but no compose provider (install podman-compose)" >&2
   exit 1
 fi
-compose() { "${COMPOSE[@]}" "$@"; }
 echo "🐳 engine: $ENGINE"
 
 # ---------- config (reuse upstream, provider-agnostic) ----------
 bash scripts/start.sh --check-config
+
+LAUNCHER_OVERRIDE=${SYLVODE_LAUNCHER_OVERRIDE:-$PROJECT_ROOT/docker-compose.launcher.yml}
+[ -r "$LAUNCHER_OVERRIDE" ] || {
+  echo "❌ compose override not readable: $LAUNCHER_OVERRIDE" >&2
+  exit 1
+}
+compose() { "${COMPOSE[@]}" -f docker-compose.yml -f "$LAUNCHER_OVERRIDE" "$@"; }
 
 # start.sh runs in a child shell; read and export the same compose settings here.
 # shellcheck source=scripts/lib/sylvode_env.sh
@@ -62,20 +117,18 @@ source "$PROJECT_ROOT/scripts/lib/sylvode_env.sh"
 for setting in \
   'SYLVODE_BIND_HOST 127.0.0.1' 'SYLVODE_API_PORT 8081' \
   'SYLVODE_MCP_PORT 8090' 'SYLVODE_FRONTEND_PORT 3000' \
-  'SYLVODE_RUNTIME_BASE ' 'SYLVODE_FRONTEND_DOCKERFILE Dockerfile'; do
+  'SYLVODE_API_IMAGE localhost/sylvode_api:latest' \
+  'SYLVODE_WORKER_IMAGE localhost/sylvode_worker:latest' \
+  'SYLVODE_MCP_IMAGE localhost/sylvode_mcp-server:latest' \
+  'SYLVODE_FRONTEND_IMAGE localhost/sylvode_frontend:latest'; do
   key=${setting%% *}
   sylvode_resolve_env_into "$key" .env "$key" "${setting#* }"
   export "${key?}"
 done
 
-# Match the runtime to host-built binaries unless a base image is configured.
-if [ -z "$SYLVODE_RUNTIME_BASE" ] && [ -r /etc/os-release ]; then
-  host_id=$(. /etc/os-release && echo "${ID:-}")
-  host_codename=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
-  if [ "$host_id" = debian ] && [ -n "$host_codename" ]; then
-    export SYLVODE_RUNTIME_BASE="debian:${host_codename}-slim"
-  fi
-fi
+project_name=${COMPOSE_PROJECT_NAME:-$(basename "$PROJECT_ROOT")}
+project_name=$(printf '%s' "$project_name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g; s/^[^a-z0-9]*//')
+[ -n "$project_name" ] || project_name=sylvode
 
 probe_host=${SYLVODE_BIND_HOST#[}
 probe_host=${probe_host%]}
@@ -88,59 +141,257 @@ api_url="http://${probe_host}:${SYLVODE_API_PORT}"
 mcp_url="http://${probe_host}:${SYLVODE_MCP_PORT}"
 frontend_url="http://${probe_host}:${SYLVODE_FRONTEND_PORT}"
 
+case "$SCOPE" in
+  all) SERVICES=(api worker mcp-server frontend) ;;
+  backend) SERVICES=(api worker mcp-server) ;;
+  frontend) SERVICES=(frontend) ;;
+esac
+image_ref() {
+  case "$1" in
+    api) printf '%s' "$SYLVODE_API_IMAGE" ;;
+    worker) printf '%s' "$SYLVODE_WORKER_IMAGE" ;;
+    mcp-server) printf '%s' "$SYLVODE_MCP_IMAGE" ;;
+    frontend) printf '%s' "$SYLVODE_FRONTEND_IMAGE" ;;
+  esac
+}
+
+# ---------- engine helpers ----------
+image_id() {
+  "$ENGINE" image inspect "$1" --format '{{.Id}}' 2>/dev/null | head -n 1 | sed 's/^sha256://' || true
+}
+container_id_for() {
+  "$ENGINE" ps -a \
+    --filter "label=com.docker.compose.project=$project_name" \
+    --filter "label=com.docker.compose.service=$1" \
+    --format '{{.ID}}' 2>/dev/null | head -n 1 || true
+}
+container_image_id() {
+  "$ENGINE" inspect "$1" --format '{{.Image}}' 2>/dev/null | head -n 1 | sed 's/^sha256://' || true
+}
+container_state() {
+  "$ENGINE" inspect "$1" --format '{{.State.Status}}' 2>/dev/null | head -n 1 || true
+}
+container_health() {
+  "$ENGINE" inspect "$1" \
+    --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null | head -n 1 || true
+}
+
+wait_for_postgres() {
+  local _ attempt
+  for attempt in $(seq 1 60); do
+    compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  echo "❌ PostgreSQL not ready" >&2
+  compose logs postgres | tail -30 >&2 || true
+  return 1
+}
+
+wait_for_url() {
+  local url=$1 label=$2 _ attempt
+  for attempt in $(seq 1 60); do
+    curl -fsS -m 5 "$url" >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  echo "❌ $label not ready at $url" >&2
+  return 1
+}
+
+# Keep PostgreSQL running across application updates. A postgres image or configuration change is
+# reported but never applied here: upgrading the database image is a separate, deliberate operation.
+ensure_postgres() {
+  local cid state
+  cid=$(container_id_for postgres)
+  if [ -z "$cid" ]; then
+    echo "  postgres: creating container"
+    compose up -d --no-build --no-deps --no-recreate postgres
+  else
+    state=$(container_state "$cid")
+    if [ "$state" = running ]; then
+      echo "  postgres: running — keeping container"
+    else
+      echo "  postgres: $state — starting container"
+      compose up -d --no-build --no-deps --no-recreate postgres
+    fi
+  fi
+  wait_for_postgres
+}
+
+require_postgres() {
+  local cid state
+  cid=$(container_id_for postgres)
+  if [ -z "$cid" ]; then
+    echo "❌ PostgreSQL is not running. Run a full startup first: bash scripts/start-podman.sh" >&2
+    exit 1
+  fi
+  state=$(container_state "$cid")
+  if [ "$state" != running ]; then
+    echo "❌ PostgreSQL is $state. Run a full startup first: bash scripts/start-podman.sh" >&2
+    exit 1
+  fi
+  if ! compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1; then
+    echo "❌ PostgreSQL is not ready. Run a full startup first: bash scripts/start-podman.sh" >&2
+    exit 1
+  fi
+}
+
+require_api() {
+  local cid state
+  cid=$(container_id_for api)
+  if [ -z "$cid" ]; then
+    echo "❌ The API is not running. Run a full startup first: bash scripts/start-podman.sh" >&2
+    exit 1
+  fi
+  state=$(container_state "$cid")
+  if [ "$state" != running ] || ! curl -fsS -m 5 "$api_url/health" >/dev/null 2>&1; then
+    echo "❌ The API is not healthy. Run a full startup first: bash scripts/start-podman.sh" >&2
+    exit 1
+  fi
+}
+
+deploy_app_service() {
+  local service=$1 ref=$2 expected=$3 cid current state health
+  cid=$(container_id_for "$service")
+  if [ -z "$cid" ]; then
+    echo "  $service: creating container"
+    compose up -d --no-build --no-deps --no-recreate "$service"
+  else
+    current=$(container_image_id "$cid")
+    if [ "$current" != "$expected" ]; then
+      echo "  $service: image changed — replacing container"
+      compose up -d --no-build --no-deps --force-recreate "$service"
+    else
+      state=$(container_state "$cid")
+      if [ "$state" = running ]; then
+        health=$(container_health "$cid")
+        if [ "$health" = unhealthy ]; then
+          echo "❌ $service is running but unhealthy with the selected image." >&2
+          echo "   Not replacing it automatically; inspect: compose logs $service" >&2
+          compose logs "$service" | tail -30 >&2 || true
+          exit 1
+        fi
+        echo "  $service: same image, running — keeping container"
+      else
+        echo "  $service: same image, $state — starting container"
+        compose up -d --no-build --no-deps --no-recreate "$service"
+      fi
+    fi
+  fi
+
+  cid=$(container_id_for "$service")
+  if [ -z "$cid" ] || [ "$(container_image_id "$cid")" != "$expected" ]; then
+    echo "❌ $service did not end up on the selected image ($ref)" >&2
+    exit 1
+  fi
+}
+
+# ---------- preflight ----------
+declare -A IMAGE_REF IMAGE_ID
+for service in "${SERVICES[@]}"; do
+  ref=$(image_ref "$service")
+  IMAGE_REF[$service]=$ref
+  if ! "$ENGINE" image inspect "$ref" >/dev/null 2>&1; then
+    if [ "$DO_BUILD" = 1 ]; then
+      : # built below
+    else
+      echo "❌ image not found locally: $ref" >&2
+      echo "   Run without --no-build to build it." >&2
+      exit 1
+    fi
+  fi
+done
+
+# ---------- dependency checks (before any build work) ----------
+case "$SCOPE" in
+  backend) require_postgres ;;
+  frontend) require_api ;;
+esac
+
 # ---------- build ----------
-if [ "$MODE" != "--no-build" ]; then
-  echo "🔨 Building release binaries..."
-  cargo build --workspace --release
+if [ "$DO_BUILD" = 1 ]; then
+  if [ "$PULL" = 1 ]; then
+    echo "📥 Refreshing base images..."
+    compose pull postgres
+  fi
+  echo "🔨 Building: ${SERVICES[*]}"
+  if [ "$PULL" = 1 ]; then
+    compose build --pull "${SERVICES[@]}"
+  else
+    compose build "${SERVICES[@]}"
+  fi
 fi
-for b in api collab-isolated-apply-worker worker mcp-server; do
-  [ -x "target/release/$b" ] || { echo "❌ missing target/release/$b" >&2; exit 1; }
+
+# Resolve every selected image before any container is touched.
+for service in "${SERVICES[@]}"; do
+  id=$(image_id "${IMAGE_REF[$service]}")
+  if [ -z "$id" ]; then
+    echo "❌ could not resolve image ID for ${IMAGE_REF[$service]}" >&2
+    exit 1
+  fi
+  IMAGE_ID[$service]=$id
 done
 
-# ---------- build before replacing any running service ----------
-[ "$MODE" = "--pull" ] && compose pull
-
-compose build
-# Do not let a changed compose hash recreate PostgreSQL during application updates.
-compose up -d --no-build --no-deps --no-recreate postgres
-for _ in $(seq 1 60); do
-  compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1 && break
-  sleep 2
+# ---------- backend executable check ----------
+validate_backend_image() {
+  local service=$1 ref=$2 command
+  case "$service" in
+    api) command='/app/api --help >/dev/null && test -x /app/collab-isolated-apply-worker' ;;
+    worker) command='/app/worker --help >/dev/null' ;;
+    mcp-server) command='/app/mcp-server --help >/dev/null' ;;
+    *) return 0 ;;
+  esac
+  if ! "$ENGINE" run --rm --network none --entrypoint /bin/sh "$ref" -c "$command" >/dev/null 2>&1; then
+    echo "❌ $service image cannot run its backend executable ($ref)." >&2
+    echo "   The packaged binary is incompatible with the image or the build is incomplete." >&2
+    exit 1
+  fi
+}
+for service in "${SERVICES[@]}"; do
+  [ "$service" = frontend ] || validate_backend_image "$service" "${IMAGE_REF[$service]}"
 done
-compose exec -T postgres pg_isready -U openpr -d openpr >/dev/null 2>&1 \
-  || { echo "❌ PostgreSQL not ready"; compose logs postgres | tail -30; exit 1; }
-echo "✅ postgres ready"
 
-# Podman Compose can keep an existing container after its image tag is rebuilt.
-# Force replacement, but exclude dependencies so PostgreSQL stays running.
-# Each service starts separately to avoid rebuilding a combined dependency graph.
-echo "♻️  Replacing application containers with the built images..."
-compose up -d --no-build --no-deps --force-recreate api
-for _ in $(seq 1 60); do
-  curl -fsS -m 5 "$api_url/health" >/dev/null 2>&1 && break
-  sleep 2
-done
-curl -fsS -m 5 "$api_url/health" >/dev/null 2>&1 \
-  || { echo "❌ API not healthy"; compose logs api | tail -40; exit 1; }
-echo "✅ api healthy"
-
-for service in worker mcp-server frontend; do
-  compose up -d --no-build --no-deps --force-recreate "$service"
-done
+# ---------- deploy ----------
+case "$SCOPE" in
+  all)
+    ensure_postgres
+    deploy_app_service api "${IMAGE_REF[api]}" "${IMAGE_ID[api]}"
+    wait_for_url "$api_url/health" "API"
+    echo "✅ api healthy"
+    deploy_app_service worker "${IMAGE_REF[worker]}" "${IMAGE_ID[worker]}"
+    deploy_app_service mcp-server "${IMAGE_REF[mcp-server]}" "${IMAGE_ID[mcp-server]}"
+    deploy_app_service frontend "${IMAGE_REF[frontend]}" "${IMAGE_ID[frontend]}"
+    ;;
+  backend)
+    deploy_app_service api "${IMAGE_REF[api]}" "${IMAGE_ID[api]}"
+    wait_for_url "$api_url/health" "API"
+    echo "✅ api healthy"
+    deploy_app_service worker "${IMAGE_REF[worker]}" "${IMAGE_ID[worker]}"
+    deploy_app_service mcp-server "${IMAGE_REF[mcp-server]}" "${IMAGE_ID[mcp-server]}"
+    ;;
+  frontend)
+    deploy_app_service frontend "${IMAGE_REF[frontend]}" "${IMAGE_ID[frontend]}"
+    ;;
+esac
 
 # ---------- final readiness ----------
-echo "⏳ Waiting for all services..."
-services_ready=0
+echo "⏳ Waiting for services..."
+ready=0
 for _ in $(seq 1 60); do
-  if curl -fsS -m 5 "$api_url/health" >/dev/null 2>&1 &&
-    curl -fsS -m 5 "$mcp_url/health" >/dev/null 2>&1 &&
-    curl -fsS -m 5 -o /dev/null "$frontend_url/" 2>/dev/null; then
-    services_ready=1
-    break
+  if [ "$SCOPE" != frontend ] &&
+    ! { curl -fsS -m 5 "$api_url/health" >/dev/null 2>&1 &&
+      curl -fsS -m 5 "$mcp_url/health" >/dev/null 2>&1; }; then
+    sleep 2
+    continue
   fi
-  sleep 2
+  if [ "$SCOPE" != backend ] &&
+    ! curl -fsS -m 5 -o /dev/null "$frontend_url/" 2>/dev/null; then
+    sleep 2
+    continue
+  fi
+  ready=1
+  break
 done
-if [ "$services_ready" -ne 1 ]; then
+if [ "$ready" -ne 1 ]; then
   echo "❌ Timeout waiting for all services" >&2
   compose ps
   exit 1
@@ -148,8 +399,12 @@ fi
 
 echo
 echo "🎉 Services:"
-echo "  Frontend: $frontend_url"
-echo "  API:      $api_url"
-echo "  MCP:      $mcp_url"
+if [ "$SCOPE" != backend ]; then
+  echo "  Frontend: $frontend_url"
+fi
+if [ "$SCOPE" != frontend ]; then
+  echo "  API:      $api_url"
+  echo "  MCP:      $mcp_url"
+fi
 echo
 compose ps

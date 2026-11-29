@@ -11,6 +11,7 @@
 !benches/**
 !migrations/**
 !skills/**
+!wit/**
 !spikes/collab-shared/**
 !spikes/collab-loro/**
 !spikes/collab-yrs-yjs/**
